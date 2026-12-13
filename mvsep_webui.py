@@ -295,10 +295,29 @@ def _num_key(k):
 def build_job_out_dir(base_out_dir: str, file_path: str, job_id: int) -> str:
     """Папка по имени песни; если занята — добавляем _job<ID> (как в PyQt-клиенте)."""
     folder = safe_fs_name(os.path.splitext(os.path.basename(file_path))[0], "audio")
-    candidate = os.path.join(base_out_dir, folder)
-    if not os.path.exists(candidate):
-        return candidate
-    return os.path.join(base_out_dir, f"{folder}_job{job_id}")
+    os.makedirs(base_out_dir, exist_ok=True)
+    suffix = 0
+    while True:
+        name = folder if not suffix else f"{folder}_job{job_id}_{suffix}"
+        candidate = os.path.join(base_out_dir, name)
+        try:
+            os.mkdir(candidate)
+            return candidate
+        except FileExistsError:
+            suffix += 1
+
+
+def output_name(raw, index, used):
+    name = safe_fs_name(str(raw or ""), f"output_{index}.wav")
+    stem, ext = os.path.splitext(name)
+    candidate = name
+    n = 1
+    # Reserve both paths, including on case-insensitive Windows volumes.
+    while candidate.casefold() in used or (candidate + ".part").casefold() in used:
+        n += 1
+        candidate = f"{stem}_{n}{ext}"
+    used.update((candidate.casefold(), (candidate + ".part").casefold()))
+    return candidate
 
 
 # ================================================================================================
@@ -800,12 +819,14 @@ def add_job(file_path, out_dir, sep_type, opts, output_format) -> int:
     return job_id
 
 
-def is_duplicate(file_path, sep_type, opts) -> bool:
+def is_duplicate(file_path, sep_type, opts, out_dir, output_format) -> bool:
     with db() as c:
         return c.execute(
             "SELECT 1 FROM Jobs WHERE filename=? AND separation=? AND options=? "
+            "AND out_dir=? AND output_format=? "
             "AND status IN ('Added','Uploading','Process','Download')",
-            (file_path, str(sep_type), json.dumps(opts, sort_keys=True))).fetchone() is not None
+            (file_path, str(sep_type), json.dumps(opts, sort_keys=True),
+             out_dir, str(output_format))).fetchone() is not None
 
 
 # ================================================================================================
@@ -847,13 +868,20 @@ class Worker:
                 fn(jid)
             except Exception:
                 logger.exception(f"Job {jid}: unexpected error")
-                update_job(jid, message="Internal error, will retry")
+                self._fail(jid, "Internal error, see log")
             finally:
                 with self.lock:
+                    current = get_job(jid)
+                    if not current or current["status"] not in ACTIVE_STATUSES:
+                        self.forget(jid)
                     self.inflight.discard(jid)
                     self.cancel_ids.discard(jid)
 
         self.pool.submit(run)
+
+    def forget(self, jid):
+        self.last_poll.pop(jid, None)
+        self.done_files.pop(jid, None)
 
     def _tick(self):
         if not get_token():
@@ -905,7 +933,7 @@ class Worker:
             t = time.time()
             if t - last_report[0] >= 2:
                 last_report[0] = t
-                update_job(jid, message=f"Uploading {sent * 100 // max(total, 1)}%")
+                update_job(jid, where_status=row["status"], message=f"Uploading {sent * 100 // max(total, 1)}%")
 
         def cancelled():
             return jid in self.cancel_ids
@@ -950,7 +978,9 @@ class Worker:
         logger.warning(f"Job {jid}: re-queued ({attempts}/{MAX_JOB_ATTEMPTS}), next try in {delay}s")
 
     def _fail(self, jid, reason, action="Error", **extra):
-        update_job(jid, status="Error", message=short(reason, 300), **extra)
+        if not update_job(jid, where_status=ACTIVE_STATUSES, status="Error",
+                          message=short(reason, 300), **extra):
+            return
         log_event(jid, action, reason)
         logger.error(f"Job {jid}: {reason}")
 
@@ -971,10 +1001,9 @@ class Worker:
             if fails >= MAX_POLL_FAILS:
                 self._fail(jid, f"Server unreachable for too long: {short(e, 150)}")
             else:
-                update_job(jid, poll_fail=fails, message=f"Network problem while polling ({fails}): {short(e, 100)}")
+                update_job(jid, where_status=row["status"], poll_fail=fails, message=f"Network problem while polling ({fails}): {short(e, 100)}")
             return
-        if row["poll_fail"]:
-            update_job(jid, poll_fail=0)
+
 
         status = str(js.get("status") or "")
         success = bool(js.get("success"))
@@ -982,13 +1011,15 @@ class Worker:
         age = time.time() - (row["hash_time"] or row["start_time"])
 
         if status in ("waiting", "processing", "distributing", "merging"):
+            if row["poll_fail"]:
+                update_job(jid, where_status=row["status"], poll_fail=0)
             text = data.get("message") or status
             if status == "waiting" and data.get("current_order") is not None:
                 text = f"waiting in queue: {data.get('current_order')} of {data.get('queue_count')}"
             elif status == "distributing" and data.get("all_chunks"):
                 text = f"distributing: {data.get('finished_chunks', 0)}/{data.get('all_chunks')} parts"
             if row["status"] == "Process":
-                update_job(jid, message=short(text, 150))
+                update_job(jid, where_status=row["status"], message=short(text, 150))
                 return
         if status == "failed":
             self._fail(jid, f"Separation failed: {_msg(js) or 'unknown server-side failure'}", "Process -> Error")
@@ -996,15 +1027,19 @@ class Worker:
         if status == "done":
             self._handle_done(jid, row, data, cfg)
             return
-        if status == "Download" or row["status"] == "Download":
-            return
+
         if status == "not_found" or not success:
             if age < NOT_FOUND_GRACE:
-                update_job(jid, message="Waiting for the server to register the job")
+                update_job(jid, where_status=row["status"], message="Waiting for the server to register the job")
                 return
             self._fail(jid, _msg(js) or "Hash not found or expired", "Process -> Error")
             return
-        logger.warning(f"Job {jid}: unrecognized status '{status}', waiting")
+        fails = (row["poll_fail"] or 0) + 1
+        if fails >= MAX_POLL_FAILS:
+            self._fail(jid, f"Unrecognized server status: {status}")
+        else:
+            update_job(jid, where_status=row["status"], poll_fail=fails,
+                       message=f"Unrecognized status: {status} ({fails}/{MAX_POLL_FAILS})")
 
     # -------------------------------------------------------------------------------- download
     def _handle_done(self, jid, row, data, cfg):
@@ -1012,22 +1047,30 @@ class Worker:
         if not isinstance(files, list) or not files:
             self._fail(jid, "Finished, but there are no output files", "Process -> Error")
             return
-        if not update_job(jid, where_status=("Process", "Download"), status="Download",
+        if not update_job(jid, where_status=("Process", "Download"), status="Download", poll_fail=0,
                           message=f"Downloading {len(files)} file(s)"):
             return
-        out_dir = row["result_dir"] or build_job_out_dir(row["out_dir"], row["filename"], jid)
-        if out_dir != row["result_dir"]:
-            update_job(jid, result_dir=out_dir)
+        out_dir = row["result_dir"]
+        if not out_dir:
+            try:
+                out_dir = build_job_out_dir(row["out_dir"], row["filename"], jid)
+            except OSError as exc:
+                self._fail(jid, f"Cannot create result directory: {exc}", dl_failed=1)
+                return
+            if not update_job(jid, where_status="Download", result_dir=out_dir):
+                return
         done = self.done_files.setdefault(jid, set())
         cancelled = lambda: jid in self.cancel_ids
         errors, saved = [], 0
+        used = set()
         for i, fi in enumerate(files, 1):
             if not isinstance(fi, dict):
+                errors.append(f"Invalid file entry {i}")
                 continue
-            url = str(fi.get("url") or "").replace("\\/", "/")
-            name = safe_fs_name(str(fi.get("download") or f"output_{i}.wav"), f"output_{i}.wav")
+            name = output_name(fi.get("download"), i, used)
+            url = str(fi.get("url") or "").replace("\\/", "/").strip()
             if not url:
-                logger.warning(f"Job {jid}: empty URL for {name}")
+                errors.append(f"Missing URL for {name}")
                 continue
             if name in done and os.path.exists(os.path.join(out_dir, name)):
                 saved += 1
@@ -1045,16 +1088,14 @@ class Worker:
                 return
             except NetworkError as e:
                 errors.append(f"{name}: {short(e, 100)}")
-        if not errors and saved:
+        if not errors and saved == len(files):
             if update_job(jid, where_status="Download", status="Complete", dl_failed=0,
                           message=f"{saved} file(s) -> {out_dir}"):
                 log_event(jid, "Download -> Complete", out_dir)
                 logger.info(f"Job {jid} complete: {saved} file(s) in {out_dir}")
             self.done_files.pop(jid, None)
             return
-        if not saved and not errors:
-            self._fail(jid, "No downloadable files in response", "Download Error", dl_failed=1)
-            return
+
         attempts = (row["attempts"] or 0) + 1
         if attempts >= MAX_JOB_ATTEMPTS:
             self._fail(jid, f"Download failed after {attempts} rounds: {'; '.join(errors)}",
@@ -1286,7 +1327,7 @@ def on_create(files, paths_text, token, out_dir, max_jobs, out_fmt):
                 if p not in missing:
                     missing.append(p)
                 continue
-            if is_duplicate(p, e["id"], e["opts"]):
+            if is_duplicate(p, e["id"], e["opts"], out_dir, out_fmt):
                 skipped += 1
                 continue
             add_job(p, out_dir, e["id"], e["opts"], str(out_fmt))
@@ -1327,7 +1368,7 @@ def _need_job(job_id):
 
 def on_open_folder(job_id):
     jid, row = _need_job(job_id)
-    folder = row["result_dir"] or build_job_out_dir(row["out_dir"], row["filename"], jid)
+    folder = row["result_dir"] or row["out_dir"]
     if not os.path.isdir(folder):
         folder = row["out_dir"]
     if not os.path.isdir(folder):
@@ -1340,31 +1381,42 @@ def on_open_folder(job_id):
 
 
 def on_retry(job_id):
-    jid, row = _need_job(job_id)
-    if row["status"] not in ("Error", "Cancelled"):
-        raise gr.Error("Only jobs with status 'Error' or 'Cancelled' can be retried.")
-    WORKER.cancel_ids.discard(jid)
-    if row["hash"] and row["dl_failed"]:
-        update_job(jid, status="Download", attempts=0, poll_fail=0, message="Retrying download")
-    else:
-        update_job(jid, status="Added", hash="", hash_time=0, attempts=0, next_try=0, poll_fail=0,
-                   message="Manual retry")
+    with WORKER.lock:
+        jid, row = _need_job(job_id)
+        if jid in WORKER.inflight:
+            raise gr.Error("Wait for the previous attempt to stop.")
+        if row["status"] not in ("Error", "Cancelled"):
+            raise gr.Error("Only failed or cancelled jobs can be retried.")
+        WORKER.forget(jid)
+        WORKER.cancel_ids.discard(jid)
+        if row["hash"] and row["dl_failed"]:
+            changes = dict(status="Download", message="Retrying download")
+        else:
+            changes = dict(status="Added", hash="", hash_time=0, result_dir="",
+                           dl_failed=0, message="Manual retry")
+        if not update_job(jid, where_status=row["status"], attempts=0,
+                          next_try=0, poll_fail=0, **changes):
+            raise gr.Error("Job changed. Refresh and retry.")
     log_event(jid, "Manual retry")
     return jobs_table()
 
 
 def on_cancel(job_id):
-    jid, row = _need_job(job_id)
-    st = row["status"]
-    if st not in ("Added", "Uploading", "Process", "Download"):
-        raise gr.Error("Only 'Added', 'Uploading', 'Process' or 'Download' jobs can be cancelled.")
-    if st in ("Uploading", "Download"):
-        WORKER.cancel_ids.add(jid)
+    with WORKER.lock:
+        jid, row = _need_job(job_id)
+        st = row["status"]
+        if st not in ("Added", *ACTIVE_STATUSES):
+            raise gr.Error("Only queued or active jobs can be cancelled.")
+        if not update_job(jid, where_status=st, status="Cancelled", message="Cancelled by user"):
+            raise gr.Error("Job changed. Refresh and retry.")
+        if jid in WORKER.inflight:
+            WORKER.cancel_ids.add(jid)
+        else:
+            WORKER.forget(jid)
     if st in ("Process", "Download") and row["hash"]:
         ok, resp = cancel_separation(row["hash"], get_token(), get_settings())
         if not ok:
             logger.warning(f"Job {jid}: server-side cancel failed ({resp})")
-    update_job(jid, status="Cancelled", message="Cancelled by user")
     log_event(jid, "Cancelled by user")
     logger.info(f"Job {jid} cancelled")
     return jobs_table()
@@ -1373,10 +1425,15 @@ def on_cancel(job_id):
 def on_clean_table(confirm):
     if not confirm:
         raise gr.Error("Tick 'Confirm' next to the button first.")
-    with db() as c:
-        c.execute("DELETE FROM Jobs")
-        c.execute("DELETE FROM Log")
-    logger.info("Jobs table cleaned")
+    with WORKER.lock, db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        rows = c.execute("SELECT id FROM Jobs WHERE status IN ('Complete','Cancelled','Error')")
+        ids = [(r["id"],) for r in rows if r["id"] not in WORKER.inflight]
+        c.executemany("DELETE FROM Log WHERE job_id=?", ids)
+        c.executemany("DELETE FROM Jobs WHERE id=?", ids)
+        for (jid,) in ids:
+            WORKER.forget(jid)
+    logger.info("Removed %d finished jobs", len(ids))
     return jobs_table(), False
 
 
@@ -1544,7 +1601,7 @@ def build_ui() -> gr.Blocks:
                 with gr.Row():
                     refresh_btn = gr.Button("Refresh Table")
                     confirm_clean = gr.Checkbox(label="Confirm", value=False, scale=0, min_width=110)
-                    clean_table_btn = gr.Button("Clean Table")
+                    clean_table_btn = gr.Button("Clear finished jobs")
                     clean_log_btn = gr.Button("Clean Log")
                 log_box = gr.Textbox(label="Application Log", lines=16, max_lines=16, interactive=False,
                                      autoscroll=True)
