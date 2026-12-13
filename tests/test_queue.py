@@ -88,3 +88,9 @@ class QueueTests(unittest.TestCase):
         self.assertTrue(app.is_duplicate("song.wav", "1", {}, self.root, "1"))
         self.assertFalse(app.is_duplicate("song.wav", "1", {}, self.root, "2"))
         self.assertFalse(app.is_duplicate("song.wav", "1", {}, "other", "1"))
+
+    def test_open_before_download(self):
+        with patch.object(app, "open_path") as launch, patch.object(app.gr, "Info", create=True):
+            app.on_open_folder(self.jid)
+            launch.assert_called_once_with(self.root)
+        self.assertFalse(Path(self.root, "song").exists())
