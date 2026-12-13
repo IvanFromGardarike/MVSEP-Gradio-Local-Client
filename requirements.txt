@@ -1,0 +1,7 @@
+gradio>=5.0
+requests>=2.31
+urllib3>=1.26
+# опционально:
+PySocks        # SOCKS5-прокси (socks5h://...)
+unidecode      # транслитерация имён файлов
+soundfile      # предупреждение, если sample rate != 44100

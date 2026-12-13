@@ -1,0 +1,26 @@
+{
+  "output_dir": "F:\\MVSEP\\output",
+  "max_concurrent_jobs": 1,
+  "show_full_path": false,
+  "output_format": "1",
+  "proxy_mode": "system",
+  "proxy_url": "",
+  "force_ipv4": false,
+  "verify_ssl": true,
+  "api_region": "auto",
+  "upload_retries": 4,
+  "selected_algos": [
+    {
+      "id": "146",
+      "opts": {
+        "add_opt1": "189"
+      }
+    },
+    {
+      "id": "146",
+      "opts": {
+        "add_opt1": "190"
+      }
+    }
+  ]
+}
