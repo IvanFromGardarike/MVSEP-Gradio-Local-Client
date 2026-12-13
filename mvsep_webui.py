@@ -1368,7 +1368,7 @@ def _need_job(job_id):
 
 def on_open_folder(job_id):
     jid, row = _need_job(job_id)
-    folder = row["result_dir"] or build_job_out_dir(row["out_dir"], row["filename"], jid)
+    folder = row["result_dir"] or row["out_dir"]
     if not os.path.isdir(folder):
         folder = row["out_dir"]
     if not os.path.isdir(folder):
